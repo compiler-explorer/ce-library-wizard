@@ -408,14 +408,20 @@ def process_rust_library(
             # Commit changes
             commit_msg = f"Add Rust crate {config.name} v{config.version}"
 
-            git_mgr.commit_changes(infra_repo_path, commit_msg)
-            git_mgr.commit_changes(main_repo_path, commit_msg)
+            infra_committed = git_mgr.commit_changes(infra_repo_path, commit_msg)
+            main_committed = git_mgr.commit_changes(main_repo_path, commit_msg)
+
+            if not infra_committed and not main_committed:
+                click.echo("⚠️  Crate version already exists - no changes to commit.")
+                return True
 
             if github_token:
                 # Push branches and create PRs
                 click.echo("\nPushing branches...")
-                git_mgr.push_branch(infra_repo_path, infra_branch)
-                git_mgr.push_branch(main_repo_path, main_branch)
+                if infra_committed:
+                    git_mgr.push_branch(infra_repo_path, infra_branch)
+                if main_committed:
+                    git_mgr.push_branch(main_repo_path, main_branch)
 
                 click.echo("\nCreating pull requests...")
                 pr_body = (
@@ -423,20 +429,29 @@ def process_rust_library(
                     f"version {config.version} to Compiler Explorer."
                 )
 
-                infra_pr_url = git_mgr.create_pull_request(
-                    GitManager.CE_INFRA_REPO, infra_branch, commit_msg, pr_body
-                )
+                if infra_committed:
+                    infra_pr_body = pr_body + PR_FOOTER
+                    infra_pr_url = git_mgr.create_pull_request(
+                        GitManager.CE_INFRA_REPO, infra_branch, commit_msg, infra_pr_body
+                    )
+                    click.echo("\n✓ Created PR:")
+                    click.echo(f"  - Infra: {infra_pr_url}")
 
-                main_pr_url = git_mgr.create_pull_request(
-                    GitManager.CE_MAIN_REPO,
-                    main_branch,
-                    commit_msg,
-                    pr_body + f"\n\nRelated PR: {infra_pr_url}",
-                )
+                if main_committed:
+                    main_pr_body = pr_body
+                    if infra_committed:
+                        main_pr_body += f"\n\nRelated PR: {infra_pr_url}"
+                    main_pr_body += PR_FOOTER
 
-                click.echo("\n✓ Created PRs:")
-                click.echo(f"  - Infra: {infra_pr_url}")
-                click.echo(f"  - Main: {main_pr_url}")
+                    main_pr_url = git_mgr.create_pull_request(
+                        GitManager.CE_MAIN_REPO,
+                        main_branch,
+                        commit_msg,
+                        main_pr_body,
+                    )
+                    if not infra_committed:
+                        click.echo("\n✓ Created PR:")
+                    click.echo(f"  - Main: {main_pr_url}")
             else:
                 display_authentication_warning()
                 return False
