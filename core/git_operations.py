@@ -244,6 +244,22 @@ class GitManager:
         except Exception:
             return ""
 
+    def stage_changes(self) -> bool:
+        """Stage everything in both repositories; returns whether that added anything"""
+        changed = False
+        for repo_path in (self.main_repo_path, self.infra_repo_path):
+            status = self._run_git_command(["git", "status", "--porcelain"], cwd=str(repo_path))
+            # The second status column is what isn't staged yet, and is blank if there is nothing
+            changed |= any(line[1] != " " for line in status.stdout.splitlines())
+            self._run_git_command(["git", "add", "-A"], cwd=str(repo_path))
+        return changed
+
+    def discard_unstaged_changes(self):
+        """Put both repositories back to what was last staged"""
+        for repo_path in (self.main_repo_path, self.infra_repo_path):
+            self._run_git_command(["git", "checkout", "--", "."], cwd=str(repo_path))
+            self._run_git_command(["git", "clean", "-fd"], cwd=str(repo_path))
+
     def commit_changes(self, repo_path: Path, message: str):
         """Stage all changes and commit if there are changes"""
         # Stage all changes

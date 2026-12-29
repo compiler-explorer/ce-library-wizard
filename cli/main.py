@@ -3,6 +3,8 @@ import logging
 import platform
 import sys
 import traceback
+from collections.abc import Callable
+from pathlib import Path
 
 import click
 
@@ -34,6 +36,12 @@ from core.subprocess_utils import run_ce_install_command
 from core.ui_utils import (
     display_authentication_warning,
 )
+from core.versions import (
+    branch_versions,
+    describe_versions,
+    format_versions,
+    summarise_versions,
+)
 
 INCLUDE_PATH_HINT = (
     "   💡 Hint: if the headers are not in the repository's include/ directory, pass "
@@ -50,6 +58,185 @@ def create_single_version_config(config: LibraryConfig, version: str) -> Library
     return LibraryConfig(**config_dict)
 
 
+def add_versions(
+    config: LibraryConfig,
+    git_mgr: GitManager,
+    add_version: Callable[[LibraryConfig], bool],
+    skip_confirmation: bool,
+) -> tuple[list[str], list[str]]:
+    """
+    Add each requested version to the same pair of checkouts, so that they end up in one
+    PR per repository. A version that fails is undone, and the user is asked whether to go
+    on without it.
+
+    Returns:
+        The versions to open PRs for, and the ones left out. Both are empty if there was
+        nothing to change.
+    """
+    versions = config.get_versions()
+    if not config.is_multi_version():
+        if add_version(config):
+            return versions, []
+        click.echo("Aborting.", err=True)
+        return [], versions
+
+    click.echo(f"\n🔢 Adding {len(versions)} versions to one PR per repository")
+    added, unchanged, failed = [], [], []
+    for i, version in enumerate(versions, 1):
+        click.echo(f"\n--- Version {i}/{len(versions)}: {version} ---")
+        try:
+            succeeded = add_version(create_single_version_config(config, version))
+        except click.exceptions.Abort:
+            raise
+        except Exception as e:
+            click.echo(f"❌ {e}", err=True)
+            succeeded = False
+
+        if not succeeded:
+            click.echo(f"Leaving out version {version}.", err=True)
+            git_mgr.discard_unstaged_changes()
+            failed.append(version)
+        elif git_mgr.stage_changes():
+            added.append(version)
+        else:
+            unchanged.append(version)
+
+    if unchanged:
+        click.echo(f"\nAlready in Compiler Explorer: {format_versions(unchanged)}")
+    if failed:
+        click.echo(f"\n⚠️  Failed: {format_versions(failed)}", err=True)
+        if added and not skip_confirmation:
+            if not click.confirm(f"Go ahead with {format_versions(added)} only?", default=True):
+                click.echo("Changes cancelled.")
+                return [], versions
+    return added, failed
+
+
+def add_cpp_version(
+    config: LibraryConfig,
+    cpp_handler: CppHandler,
+    git_mgr: GitManager,
+    debug: bool,
+    install_test: bool,
+    build_test: str,
+) -> bool:
+    """Add one version of a C++ library to both repositories, and test it"""
+    nightly_method = config.get_nightly_method()
+    nightly = nightly_method is not None
+
+    # Add library to libraries.yaml
+    library_id = cpp_handler.add_library(config)
+    if not library_id:
+        click.echo("❌ Failed to add library to libraries.yaml", err=True)
+        return False
+
+    # Generate C++ properties
+    click.echo("Generating C++ properties...")
+    if not cpp_handler.generate_properties(
+        library_id,
+        config.version,
+        str(config.github_url) if config.github_url else None,
+        config.include_path,
+        nightly=nightly,
+    ):
+        click.echo("❌ Failed to generate C++ properties", err=True)
+        return False
+
+    if nightly_method and not cpp_handler.move_to_nightly(
+        library_id, config.version, nightly_method
+    ):
+        click.echo("❌ Failed to move the library to the nightly section", err=True)
+        return False
+
+    click.echo("✓ Modified libraries.yaml and generated properties")
+
+    # Check library paths
+    if install_test:
+        # Run install test if requested (non-Windows only)
+        if platform.system() == "Windows":
+            click.echo("\n⚠️  Install test is not supported on Windows")
+        else:
+            click.echo("\n🧪 Running install test...")
+            if not cpp_handler.run_install_test(library_id, config.version, nightly=nightly):
+                click.echo("❌ Install test failed.", err=True)
+                click.echo(INCLUDE_PATH_HINT, err=True)
+                return False
+            click.echo("✓ Install test passed")
+    else:
+        # Just check paths without installing
+        click.echo("\n🔍 Checking library paths...")
+        if not cpp_handler.check_library_paths(library_id, config.version, nightly=nightly):
+            click.echo("❌ Path check failed.", err=True)
+            return False
+        click.echo("✓ Path check passed")
+
+    # Run build test based on mode
+    should_build_test = build_test.lower()
+    is_auto_mode = should_build_test == "auto"
+
+    if should_build_test != "no":
+        # Skip build test for header-only libraries (no cmake)
+        if is_auto_mode and config.library_type == LibraryType.HEADER_ONLY:
+            if debug:
+                click.echo("\n🔍 Skipping build test for header-only library")
+        elif platform.system() == "Windows":
+            if should_build_test == "yes":
+                click.echo("\n⚠️  Build test is not supported on Windows")
+        else:
+            available, msg = cpp_handler.is_build_test_available()
+            if not available:
+                if should_build_test == "yes":
+                    click.echo(f"\n❌ {msg}", err=True)
+                    return False
+                # Auto mode: silently skip if no compiler
+            else:
+                click.echo(f"\n🔨 Running build test... ({msg})")
+                build_result = cpp_handler.run_build_test(
+                    library_id, config.version, nightly=nightly
+                )
+                if not build_result.success:
+                    click.echo("❌ Build test failed.", err=True)
+                    if build_result.staging_dir:
+                        git_mgr.keep_temp = True
+                        click.echo(
+                            f"   Build directory: {build_result.staging_dir}",
+                            err=True,
+                        )
+                    if is_auto_mode:
+                        click.echo(
+                            "   💡 Hint: Use --build-test=no to skip build testing "
+                            "if this failure is expected.",
+                            err=True,
+                        )
+                    return False
+                click.echo("✓ Build test passed")
+                if build_result.artifacts:
+                    click.echo("  Artifacts produced:")
+                    click.echo(f"  {build_result.get_artifact_summary()}")
+                if build_result.link_verification:
+                    click.echo("  Link library verification:")
+                    click.echo(f"  {build_result.get_link_verification_summary()}")
+                    if build_result.missing_links:
+                        click.echo(
+                            f"  ⚠️  Missing: {', '.join(build_result.missing_links)}",
+                            err=True,
+                        )
+                        if build_result.staging_dir:
+                            git_mgr.keep_temp = True
+                            click.echo(
+                                f"   Build directory: {build_result.staging_dir}",
+                                err=True,
+                            )
+                        click.echo(
+                            "   💡 Hint: If this library produces both static and"
+                            " shared artifacts, try --type=static or --type=shared"
+                            " to select the correct one.",
+                            err=True,
+                        )
+                        return False
+    return True
+
+
 def process_cpp_library(
     config: LibraryConfig,
     github_token: str | None = None,
@@ -62,14 +249,15 @@ def process_cpp_library(
     yes: bool = False,
 ) -> bool:
     """Process a C++ library addition"""
-    click.echo(f"\nProcessing C++ library: {config.library_id} v{config.version}")
+    requested = config.get_versions()
+    click.echo(f"\nProcessing C++ library: {config.library_id} {format_versions(requested, 'v')}")
 
     with GitManager(github_token, debug=debug, keep_temp=keep_temp, dry_run=dry_run) as git_mgr:
         click.echo("Cloning repositories...")
         main_repo_path, infra_repo_path = git_mgr.clone_repositories()
 
         # Create feature branches
-        branch_name = f"add-cpp-{config.library_id}-{config.version}".replace(".", "-")
+        branch_name = f"add-cpp-{config.library_id}-{branch_versions(requested)}".replace(".", "-")
         infra_branch = f"{branch_name}-infra"
         main_branch = f"{branch_name}-main"
         git_mgr.create_branch(infra_repo_path, infra_branch)
@@ -80,123 +268,17 @@ def process_cpp_library(
         cpp_handler = CppHandler(infra_repo_path, main_repo_path, debug=debug)
 
         try:
-            nightly_method = config.get_nightly_method()
-            nightly = nightly_method is not None
-
-            # Add library to libraries.yaml
-            library_id = cpp_handler.add_library(config)
-            if not library_id:
-                click.echo("❌ Failed to add library to libraries.yaml", err=True)
+            added, failed = add_versions(
+                config,
+                git_mgr,
+                lambda version_config: add_cpp_version(
+                    version_config, cpp_handler, git_mgr, debug, install_test, build_test
+                ),
+                yes or dry_run,
+            )
+            if failed and not added:
                 return False
-
-            # Generate C++ properties
-            click.echo("Generating C++ properties...")
-            if not cpp_handler.generate_properties(
-                library_id,
-                config.version,
-                str(config.github_url) if config.github_url else None,
-                config.include_path,
-                nightly=nightly,
-            ):
-                click.echo("❌ Failed to generate C++ properties", err=True)
-                return False
-
-            if nightly_method and not cpp_handler.move_to_nightly(
-                library_id, config.version, nightly_method
-            ):
-                click.echo("❌ Failed to move the library to the nightly section", err=True)
-                return False
-
-            click.echo("✓ Modified libraries.yaml and generated properties")
-
-            # Check library paths
-            if install_test:
-                # Run install test if requested (non-Windows only)
-                if platform.system() == "Windows":
-                    click.echo("\n⚠️  Install test is not supported on Windows")
-                else:
-                    click.echo("\n🧪 Running install test...")
-                    if not cpp_handler.run_install_test(
-                        library_id, config.version, nightly=nightly
-                    ):
-                        click.echo("❌ Install test failed. Aborting.", err=True)
-                        click.echo(INCLUDE_PATH_HINT, err=True)
-                        return False
-                    click.echo("✓ Install test passed")
-            else:
-                # Just check paths without installing
-                click.echo("\n🔍 Checking library paths...")
-                if not cpp_handler.check_library_paths(library_id, config.version, nightly=nightly):
-                    click.echo("❌ Path check failed. Aborting.", err=True)
-                    return False
-                click.echo("✓ Path check passed")
-
-            # Run build test based on mode
-            should_build_test = build_test.lower()
-            is_auto_mode = should_build_test == "auto"
-
-            if should_build_test != "no":
-                # Skip build test for header-only libraries (no cmake)
-                if is_auto_mode and config.library_type == LibraryType.HEADER_ONLY:
-                    if debug:
-                        click.echo("\n🔍 Skipping build test for header-only library")
-                elif platform.system() == "Windows":
-                    if should_build_test == "yes":
-                        click.echo("\n⚠️  Build test is not supported on Windows")
-                else:
-                    available, msg = cpp_handler.is_build_test_available()
-                    if not available:
-                        if should_build_test == "yes":
-                            click.echo(f"\n❌ {msg}", err=True)
-                            return False
-                        # Auto mode: silently skip if no compiler
-                    else:
-                        click.echo(f"\n🔨 Running build test... ({msg})")
-                        build_result = cpp_handler.run_build_test(
-                            library_id, config.version, nightly=nightly
-                        )
-                        if not build_result.success:
-                            click.echo("❌ Build test failed.", err=True)
-                            if build_result.staging_dir:
-                                git_mgr.keep_temp = True
-                                click.echo(
-                                    f"   Build directory: {build_result.staging_dir}",
-                                    err=True,
-                                )
-                            if is_auto_mode:
-                                click.echo(
-                                    "   💡 Hint: Use --build-test=no to skip build testing "
-                                    "if this failure is expected.",
-                                    err=True,
-                                )
-                            click.echo("Aborting.", err=True)
-                            return False
-                        click.echo("✓ Build test passed")
-                        if build_result.artifacts:
-                            click.echo("  Artifacts produced:")
-                            click.echo(f"  {build_result.get_artifact_summary()}")
-                        if build_result.link_verification:
-                            click.echo("  Link library verification:")
-                            click.echo(f"  {build_result.get_link_verification_summary()}")
-                            if build_result.missing_links:
-                                click.echo(
-                                    f"  ⚠️  Missing: {', '.join(build_result.missing_links)}",
-                                    err=True,
-                                )
-                                if build_result.staging_dir:
-                                    git_mgr.keep_temp = True
-                                    click.echo(
-                                        f"   Build directory: {build_result.staging_dir}",
-                                        err=True,
-                                    )
-                                click.echo(
-                                    "   💡 Hint: If this library produces both static and"
-                                    " shared artifacts, try --type=static or --type=shared"
-                                    " to select the correct one.",
-                                    err=True,
-                                )
-                                click.echo("Aborting.", err=True)
-                                return False
+            versions = added or requested
 
             # Show diffs if verify or dry_run flag is set
             if verify or dry_run:
@@ -225,21 +307,21 @@ def process_cpp_library(
                 # Exit early if dry-run mode
                 if dry_run:
                     click.echo("\n🔍 Dry run complete - no changes committed.")
-                    return True
+                    return not failed
 
                 if not yes and not click.confirm("\nDo you want to proceed with these changes?"):
                     click.echo("Changes cancelled.")
                     return False
 
             # Commit changes
-            commit_msg = f"Add C++ library {config.library_id} v{config.version}"
+            commit_msg = f"Add C++ library {config.library_id} {summarise_versions(versions, 'v')}"
 
             infra_committed = git_mgr.commit_changes(infra_repo_path, commit_msg)
             main_committed = git_mgr.commit_changes(main_repo_path, commit_msg)
 
             if not infra_committed and not main_committed:
                 click.echo("⚠️  Library version already exists - no changes to commit.")
-                return True
+                return not failed
 
             if github_token:
                 # Only proceed with pushing and PRs if we have commits
@@ -254,7 +336,7 @@ def process_cpp_library(
                     click.echo("\nCreating pull requests...")
                     pr_body = (
                         f"This PR adds the C++ library **{config.library_id}** "
-                        f"version {config.version} to Compiler Explorer.\n\n"
+                        f"{describe_versions(versions)} to Compiler Explorer.\n\n"
                     )
                     pr_body += f"- GitHub URL: {config.github_url}\n"
                     library_type = config.library_type.value if config.library_type else "Unknown"
@@ -289,11 +371,67 @@ def process_cpp_library(
             else:
                 display_authentication_warning()
                 return False
-            return True
+            return not failed
 
         except Exception as e:
             click.echo(f"\n❌ Error processing C++ library: {e}", err=True)
             raise
+
+
+def add_rust_version(
+    config: LibraryConfig,
+    rust_handler: RustLibraryHandler,
+    git_mgr: GitManager,
+    main_repo_path: Path,
+    build_test: str,
+) -> bool:
+    """Add one version of a Rust library to both repositories, and test it"""
+    libraries_yaml_path, new_props_content = rust_handler.process_rust_library(config)
+    click.echo(f"✓ Modified {libraries_yaml_path.name}")
+
+    # Run build test based on mode
+    should_build_test = build_test.lower()
+    is_auto_mode = should_build_test == "auto"
+
+    if should_build_test != "no":
+        if platform.system() == "Windows":
+            if should_build_test == "yes":
+                click.echo("\n⚠️  Build test is not supported on Windows")
+        else:
+            available, msg = rust_handler.is_build_test_available()
+            if not available:
+                if should_build_test == "yes":
+                    click.echo(f"\n❌ {msg}", err=True)
+                    return False
+                # Auto mode: silently skip if no compiler
+            else:
+                click.echo(f"\n🔨 Running Rust build test... ({msg})")
+                build_result = rust_handler.run_build_test(config.name, config.version)
+                if not build_result.success:
+                    click.echo("❌ Build test failed.", err=True)
+                    if build_result.staging_dir:
+                        git_mgr.keep_temp = True
+                        click.echo(
+                            f"   Build directory: {build_result.staging_dir}",
+                            err=True,
+                        )
+                    if is_auto_mode:
+                        click.echo(
+                            "   💡 Hint: Use --build-test=no to skip build testing "
+                            "if this failure is expected.",
+                            err=True,
+                        )
+                    return False
+                click.echo("✓ Build test passed")
+                if build_result.artifacts:
+                    click.echo("  Artifacts produced:")
+                    click.echo(f"  {build_result.get_artifact_summary()}")
+
+    # Update main repo with new properties
+    click.echo("Updating rust.amazon.properties...")
+    props_file = update_rust_properties(main_repo_path, new_props_content)
+    click.echo(f"✓ Modified {props_file.name}")
+    return True
 
 
 def process_rust_library(
@@ -307,14 +445,15 @@ def process_rust_library(
     yes: bool = False,
 ) -> bool:
     """Process a Rust library addition"""
-    click.echo(f"\nProcessing Rust crate: {config.name} v{config.version}")
+    requested = config.get_versions()
+    click.echo(f"\nProcessing Rust crate: {config.name} {format_versions(requested, 'v')}")
 
     with GitManager(github_token, debug=debug, keep_temp=keep_temp, dry_run=dry_run) as git_mgr:
         click.echo("Cloning repositories...")
         main_repo_path, infra_repo_path = git_mgr.clone_repositories()
 
         # Create feature branches
-        branch_name = f"add-rust-{config.name}-{config.version}".replace(".", "-")
+        branch_name = f"add-rust-{config.name}-{branch_versions(requested)}".replace(".", "-")
         infra_branch = f"{branch_name}-infra"
         main_branch = f"{branch_name}-main"
         git_mgr.create_branch(infra_repo_path, infra_branch)
@@ -325,52 +464,17 @@ def process_rust_library(
         rust_handler = RustLibraryHandler(infra_repo_path, debug=debug)
 
         try:
-            libraries_yaml_path, new_props_content = rust_handler.process_rust_library(config)
-            click.echo(f"✓ Modified {libraries_yaml_path.name}")
-
-            # Run build test based on mode
-            should_build_test = build_test.lower()
-            is_auto_mode = should_build_test == "auto"
-
-            if should_build_test != "no":
-                if platform.system() == "Windows":
-                    if should_build_test == "yes":
-                        click.echo("\n⚠️  Build test is not supported on Windows")
-                else:
-                    available, msg = rust_handler.is_build_test_available()
-                    if not available:
-                        if should_build_test == "yes":
-                            click.echo(f"\n❌ {msg}", err=True)
-                            return False
-                        # Auto mode: silently skip if no compiler
-                    else:
-                        click.echo(f"\n🔨 Running Rust build test... ({msg})")
-                        build_result = rust_handler.run_build_test(config.name, config.version)
-                        if not build_result.success:
-                            click.echo("❌ Build test failed.", err=True)
-                            if build_result.staging_dir:
-                                git_mgr.keep_temp = True
-                                click.echo(
-                                    f"   Build directory: {build_result.staging_dir}",
-                                    err=True,
-                                )
-                            if is_auto_mode:
-                                click.echo(
-                                    "   💡 Hint: Use --build-test=no to skip build testing "
-                                    "if this failure is expected.",
-                                    err=True,
-                                )
-                            click.echo("Aborting.", err=True)
-                            return False
-                        click.echo("✓ Build test passed")
-                        if build_result.artifacts:
-                            click.echo("  Artifacts produced:")
-                            click.echo(f"  {build_result.get_artifact_summary()}")
-
-            # Update main repo with new properties
-            click.echo("Updating rust.amazon.properties...")
-            props_file = update_rust_properties(main_repo_path, new_props_content)
-            click.echo(f"✓ Modified {props_file.name}")
+            added, failed = add_versions(
+                config,
+                git_mgr,
+                lambda version_config: add_rust_version(
+                    version_config, rust_handler, git_mgr, main_repo_path, build_test
+                ),
+                yes or dry_run,
+            )
+            if failed and not added:
+                return False
+            versions = added or requested
 
             # Show diffs if verify or dry_run flag is set
             if verify or dry_run:
@@ -399,21 +503,21 @@ def process_rust_library(
                 # Exit early if dry-run mode
                 if dry_run:
                     click.echo("\n🔍 Dry run complete - no changes committed.")
-                    return True
+                    return not failed
 
                 if not yes and not click.confirm("\nDo you want to proceed with these changes?"):
                     click.echo("Changes cancelled.")
                     return False
 
             # Commit changes
-            commit_msg = f"Add Rust crate {config.name} v{config.version}"
+            commit_msg = f"Add Rust crate {config.name} {summarise_versions(versions, 'v')}"
 
             infra_committed = git_mgr.commit_changes(infra_repo_path, commit_msg)
             main_committed = git_mgr.commit_changes(main_repo_path, commit_msg)
 
             if not infra_committed and not main_committed:
                 click.echo("⚠️  Crate version already exists - no changes to commit.")
-                return True
+                return not failed
 
             if github_token:
                 # Push branches and create PRs
@@ -426,7 +530,7 @@ def process_rust_library(
                 click.echo("\nCreating pull requests...")
                 pr_body = (
                     f"This PR adds the Rust crate **{config.name}** "
-                    f"version {config.version} to Compiler Explorer."
+                    f"{describe_versions(versions)} to Compiler Explorer."
                 )
 
                 if infra_committed:
@@ -455,11 +559,110 @@ def process_rust_library(
             else:
                 display_authentication_warning()
                 return False
-            return True
+            return not failed
 
         except Exception as e:
             click.echo(f"\n❌ Error processing Rust library: {e}", err=True)
             raise
+
+
+def add_c_version(
+    config: LibraryConfig,
+    c_handler: CHandler,
+    git_mgr: GitManager,
+    debug: bool,
+    build_test: str,
+) -> bool:
+    """Add one version of a C library to both repositories, and test it"""
+    # Add library to libraries.yaml
+    library_id = c_handler.add_library(config)
+    if not library_id:
+        click.echo("❌ Failed to add library to libraries.yaml", err=True)
+        return False
+
+    # Generate C properties
+    click.echo("Generating C properties...")
+    if not c_handler.generate_properties(
+        library_id,
+        config.version,
+        str(config.github_url) if config.github_url else None,
+        config.include_path,
+    ):
+        click.echo("❌ Failed to generate C properties", err=True)
+        return False
+
+    click.echo("✓ Modified libraries.yaml and generated properties")
+
+    # Check library paths
+    click.echo("\n🔍 Checking library paths...")
+    if not c_handler.check_library_paths(library_id, config.version):
+        click.echo("❌ Path check failed.", err=True)
+        return False
+    click.echo("✓ Path check passed")
+
+    # Run build test based on mode
+    should_build_test = build_test.lower()
+    is_auto_mode = should_build_test == "auto"
+
+    if should_build_test != "no":
+        # Skip build test for header-only libraries (no cmake)
+        if is_auto_mode and config.library_type == LibraryType.HEADER_ONLY:
+            if debug:
+                click.echo("\n🔍 Skipping build test for header-only library")
+        elif platform.system() == "Windows":
+            if should_build_test == "yes":
+                click.echo("\n⚠️  Build test is not supported on Windows")
+        else:
+            available, msg = c_handler.is_build_test_available()
+            if not available:
+                if should_build_test == "yes":
+                    click.echo(f"\n❌ {msg}", err=True)
+                    return False
+                # Auto mode: silently skip if no compiler
+            else:
+                click.echo(f"\n🔨 Running build test... ({msg})")
+                build_result = c_handler.run_build_test(library_id, config.version)
+                if not build_result.success:
+                    click.echo("❌ Build test failed.", err=True)
+                    if build_result.staging_dir:
+                        git_mgr.keep_temp = True
+                        click.echo(
+                            f"   Build directory: {build_result.staging_dir}",
+                            err=True,
+                        )
+                    if is_auto_mode:
+                        click.echo(
+                            "   💡 Hint: Use --build-test=no to skip build testing "
+                            "if this failure is expected.",
+                            err=True,
+                        )
+                    return False
+                click.echo("✓ Build test passed")
+                if build_result.artifacts:
+                    click.echo("  Artifacts produced:")
+                    click.echo(f"  {build_result.get_artifact_summary()}")
+                if build_result.link_verification:
+                    click.echo("  Link library verification:")
+                    click.echo(f"  {build_result.get_link_verification_summary()}")
+                    if build_result.missing_links:
+                        click.echo(
+                            f"  ⚠️  Missing: {', '.join(build_result.missing_links)}",
+                            err=True,
+                        )
+                        if build_result.staging_dir:
+                            git_mgr.keep_temp = True
+                            click.echo(
+                                f"   Build directory: {build_result.staging_dir}",
+                                err=True,
+                            )
+                        click.echo(
+                            "   💡 Hint: If this library produces both static and"
+                            " shared artifacts, try --type=static or --type=shared"
+                            " to select the correct one.",
+                            err=True,
+                        )
+                        return False
+    return True
 
 
 def process_c_library(
@@ -474,14 +677,15 @@ def process_c_library(
     yes: bool = False,
 ) -> bool:
     """Process a C library addition"""
-    click.echo(f"\nProcessing C library: {config.library_id} v{config.version}")
+    requested = config.get_versions()
+    click.echo(f"\nProcessing C library: {config.library_id} {format_versions(requested, 'v')}")
 
     with GitManager(github_token, debug=debug, keep_temp=keep_temp, dry_run=dry_run) as git_mgr:
         click.echo("Cloning repositories...")
         main_repo_path, infra_repo_path = git_mgr.clone_repositories()
 
         # Create feature branches
-        branch_name = f"add-c-{config.library_id}-{config.version}".replace(".", "-")
+        branch_name = f"add-c-{config.library_id}-{branch_versions(requested)}".replace(".", "-")
         infra_branch = f"{branch_name}-infra"
         main_branch = f"{branch_name}-main"
         git_mgr.create_branch(infra_repo_path, infra_branch)
@@ -492,96 +696,17 @@ def process_c_library(
         c_handler = CHandler(infra_repo_path, main_repo_path, debug=debug)
 
         try:
-            # Add library to libraries.yaml
-            library_id = c_handler.add_library(config)
-            if not library_id:
-                click.echo("❌ Failed to add library to libraries.yaml", err=True)
+            added, failed = add_versions(
+                config,
+                git_mgr,
+                lambda version_config: add_c_version(
+                    version_config, c_handler, git_mgr, debug, build_test
+                ),
+                yes or dry_run,
+            )
+            if failed and not added:
                 return False
-
-            # Generate C properties
-            click.echo("Generating C properties...")
-            if not c_handler.generate_properties(
-                library_id,
-                config.version,
-                str(config.github_url) if config.github_url else None,
-                config.include_path,
-            ):
-                click.echo("❌ Failed to generate C properties", err=True)
-                return False
-
-            click.echo("✓ Modified libraries.yaml and generated properties")
-
-            # Check library paths
-            click.echo("\n🔍 Checking library paths...")
-            if not c_handler.check_library_paths(library_id, config.version):
-                click.echo("❌ Path check failed. Aborting.", err=True)
-                return False
-            click.echo("✓ Path check passed")
-
-            # Run build test based on mode
-            should_build_test = build_test.lower()
-            is_auto_mode = should_build_test == "auto"
-
-            if should_build_test != "no":
-                # Skip build test for header-only libraries (no cmake)
-                if is_auto_mode and config.library_type == LibraryType.HEADER_ONLY:
-                    if debug:
-                        click.echo("\n🔍 Skipping build test for header-only library")
-                elif platform.system() == "Windows":
-                    if should_build_test == "yes":
-                        click.echo("\n⚠️  Build test is not supported on Windows")
-                else:
-                    available, msg = c_handler.is_build_test_available()
-                    if not available:
-                        if should_build_test == "yes":
-                            click.echo(f"\n❌ {msg}", err=True)
-                            return False
-                        # Auto mode: silently skip if no compiler
-                    else:
-                        click.echo(f"\n🔨 Running build test... ({msg})")
-                        build_result = c_handler.run_build_test(library_id, config.version)
-                        if not build_result.success:
-                            click.echo("❌ Build test failed.", err=True)
-                            if build_result.staging_dir:
-                                git_mgr.keep_temp = True
-                                click.echo(
-                                    f"   Build directory: {build_result.staging_dir}",
-                                    err=True,
-                                )
-                            if is_auto_mode:
-                                click.echo(
-                                    "   💡 Hint: Use --build-test=no to skip build testing "
-                                    "if this failure is expected.",
-                                    err=True,
-                                )
-                            click.echo("Aborting.", err=True)
-                            return False
-                        click.echo("✓ Build test passed")
-                        if build_result.artifacts:
-                            click.echo("  Artifacts produced:")
-                            click.echo(f"  {build_result.get_artifact_summary()}")
-                        if build_result.link_verification:
-                            click.echo("  Link library verification:")
-                            click.echo(f"  {build_result.get_link_verification_summary()}")
-                            if build_result.missing_links:
-                                click.echo(
-                                    f"  ⚠️  Missing: {', '.join(build_result.missing_links)}",
-                                    err=True,
-                                )
-                                if build_result.staging_dir:
-                                    git_mgr.keep_temp = True
-                                    click.echo(
-                                        f"   Build directory: {build_result.staging_dir}",
-                                        err=True,
-                                    )
-                                click.echo(
-                                    "   💡 Hint: If this library produces both static and"
-                                    " shared artifacts, try --type=static or --type=shared"
-                                    " to select the correct one.",
-                                    err=True,
-                                )
-                                click.echo("Aborting.", err=True)
-                                return False
+            versions = added or requested
 
             # Show diffs if verify or dry_run flag is set
             if verify or dry_run:
@@ -610,21 +735,21 @@ def process_c_library(
                 # Exit early if dry-run mode
                 if dry_run:
                     click.echo("\n🔍 Dry run complete - no changes committed.")
-                    return True
+                    return not failed
 
                 if not yes and not click.confirm("\nDo you want to proceed with these changes?"):
                     click.echo("Changes cancelled.")
                     return False
 
             # Commit changes
-            commit_msg = f"Add C library {config.library_id} v{config.version}"
+            commit_msg = f"Add C library {config.library_id} {summarise_versions(versions, 'v')}"
 
             infra_committed = git_mgr.commit_changes(infra_repo_path, commit_msg)
             main_committed = git_mgr.commit_changes(main_repo_path, commit_msg)
 
             if not infra_committed and not main_committed:
                 click.echo("⚠️  Library version already exists - no changes to commit.")
-                return True
+                return not failed
 
             if github_token:
                 # Only proceed with pushing and PRs if we have commits
@@ -639,7 +764,7 @@ def process_c_library(
                     click.echo("\nCreating pull requests...")
                     pr_body = (
                         f"This PR adds the C library **{config.library_id}** "
-                        f"version {config.version} to Compiler Explorer.\n\n"
+                        f"{describe_versions(versions)} to Compiler Explorer.\n\n"
                     )
                     pr_body += f"- GitHub URL: {config.github_url}\n"
                     library_type = config.library_type.value if config.library_type else "Unknown"
@@ -674,7 +799,7 @@ def process_c_library(
             else:
                 display_authentication_warning()
                 return False
-            return True
+            return not failed
 
         except Exception as e:
             click.echo(f"\n❌ Error processing C library: {e}", err=True)
@@ -843,6 +968,66 @@ def process_top_rust_crates(
             raise
 
 
+def add_fortran_version(
+    config: LibraryConfig,
+    fortran_handler: FortranHandler,
+    git_mgr: GitManager,
+    build_test: str,
+) -> bool:
+    """Add one version of a Fortran library to both repositories, and test it"""
+    library_id = fortran_handler.add_library(config)
+    if not library_id:
+        click.echo("❌ Failed to add library to libraries.yaml", err=True)
+        return False
+
+    click.echo("Updating fortran.amazon.properties...")
+    config.library_id = library_id
+    if not fortran_handler.update_fortran_properties(library_id, config):
+        click.echo("❌ Failed to update Fortran properties", err=True)
+        return False
+
+    click.echo(SUCCESS_MODIFIED_FILES)
+
+    # Run build test based on mode
+    should_build_test = build_test.lower()
+    is_auto_mode = should_build_test == "auto"
+
+    if should_build_test != "no":
+        if platform.system() == "Windows":
+            if should_build_test == "yes":
+                click.echo("\n⚠️  Build test is not supported on Windows")
+        else:
+            available, msg = fortran_handler.is_build_test_available()
+            if not available:
+                if should_build_test == "yes":
+                    click.echo(f"\n❌ {msg}", err=True)
+                    return False
+                # Auto mode: silently skip if no compiler
+            else:
+                click.echo(f"\n🔨 Running Fortran build test... ({msg})")
+                build_result = fortran_handler.run_build_test(library_id, config.version)
+                if not build_result.success:
+                    click.echo("❌ Build test failed.", err=True)
+                    if build_result.staging_dir:
+                        git_mgr.keep_temp = True
+                        click.echo(
+                            f"   Build directory: {build_result.staging_dir}",
+                            err=True,
+                        )
+                    if is_auto_mode:
+                        click.echo(
+                            "   💡 Hint: Use --build-test=no to skip build testing "
+                            "if this failure is expected.",
+                            err=True,
+                        )
+                    return False
+                click.echo("✓ Build test passed")
+                if build_result.artifacts:
+                    click.echo("  Artifacts produced:")
+                    click.echo(f"  {build_result.get_artifact_summary()}")
+    return True
+
+
 def process_fortran_library(
     config: LibraryConfig,
     github_token: str | None = None,
@@ -854,7 +1039,11 @@ def process_fortran_library(
     yes: bool = False,
 ) -> bool:
     """Process a Fortran library addition"""
-    click.echo(f"\nProcessing Fortran library: {config.library_id or 'unknown'} v{config.version}")
+    requested = config.get_versions()
+    click.echo(
+        f"\nProcessing Fortran library: {config.library_id or 'unknown'} "
+        f"{format_versions(requested, 'v')}"
+    )
 
     with GitManager(github_token, debug=debug, keep_temp=keep_temp, dry_run=dry_run) as git_mgr:
         click.echo("Cloning repositories...")
@@ -863,7 +1052,7 @@ def process_fortran_library(
         library_name = config.library_id or FortranHandler.suggest_library_id_static(
             config.github_url
         )
-        branch_name = f"add-fortran-{library_name}-{config.version}".replace(".", "-")
+        branch_name = f"add-fortran-{library_name}-{branch_versions(requested)}".replace(".", "-")
         infra_branch = f"{branch_name}-infra"
         main_branch = f"{branch_name}-main"
         git_mgr.create_branch(infra_repo_path, infra_branch)
@@ -873,57 +1062,17 @@ def process_fortran_library(
         fortran_handler = FortranHandler(infra_repo_path, main_repo_path, debug=debug)
 
         try:
-            library_id = fortran_handler.add_library(config)
-            if not library_id:
-                click.echo("❌ Failed to add library to libraries.yaml", err=True)
+            added, failed = add_versions(
+                config,
+                git_mgr,
+                lambda version_config: add_fortran_version(
+                    version_config, fortran_handler, git_mgr, build_test
+                ),
+                yes or dry_run,
+            )
+            if failed and not added:
                 return False
-
-            click.echo("Updating fortran.amazon.properties...")
-            config.library_id = library_id
-            if not fortran_handler.update_fortran_properties(library_id, config):
-                click.echo("❌ Failed to update Fortran properties", err=True)
-                return False
-
-            click.echo(SUCCESS_MODIFIED_FILES)
-
-            # Run build test based on mode
-            should_build_test = build_test.lower()
-            is_auto_mode = should_build_test == "auto"
-
-            if should_build_test != "no":
-                if platform.system() == "Windows":
-                    if should_build_test == "yes":
-                        click.echo("\n⚠️  Build test is not supported on Windows")
-                else:
-                    available, msg = fortran_handler.is_build_test_available()
-                    if not available:
-                        if should_build_test == "yes":
-                            click.echo(f"\n❌ {msg}", err=True)
-                            return False
-                        # Auto mode: silently skip if no compiler
-                    else:
-                        click.echo(f"\n🔨 Running Fortran build test... ({msg})")
-                        build_result = fortran_handler.run_build_test(library_id, config.version)
-                        if not build_result.success:
-                            click.echo("❌ Build test failed.", err=True)
-                            if build_result.staging_dir:
-                                git_mgr.keep_temp = True
-                                click.echo(
-                                    f"   Build directory: {build_result.staging_dir}",
-                                    err=True,
-                                )
-                            if is_auto_mode:
-                                click.echo(
-                                    "   💡 Hint: Use --build-test=no to skip build testing "
-                                    "if this failure is expected.",
-                                    err=True,
-                                )
-                            click.echo("Aborting.", err=True)
-                            return False
-                        click.echo("✓ Build test passed")
-                        if build_result.artifacts:
-                            click.echo("  Artifacts produced:")
-                            click.echo(f"  {build_result.get_artifact_summary()}")
+            versions = added or requested
 
             # Show diffs if verify or dry_run flag is set
             if verify or dry_run:
@@ -952,20 +1101,20 @@ def process_fortran_library(
                 # Exit early if dry-run mode
                 if dry_run:
                     click.echo("\n🔍 Dry run complete - no changes committed.")
-                    return True
+                    return not failed
 
                 if not yes and not click.confirm("\nDo you want to proceed with these changes?"):
                     click.echo("Changes cancelled.")
                     return False
 
-            commit_msg = f"Add Fortran library {library_id} v{config.version}"
+            commit_msg = f"Add Fortran library {library_name} {summarise_versions(versions, 'v')}"
 
             infra_committed = git_mgr.commit_changes(infra_repo_path, commit_msg)
             main_committed = git_mgr.commit_changes(main_repo_path, commit_msg)
 
             if not infra_committed and not main_committed:
                 click.echo("⚠️  Library version already exists - no changes to commit.")
-                return True
+                return not failed
 
             if github_token:
                 # Only proceed with pushing and PRs if we have commits
@@ -979,8 +1128,8 @@ def process_fortran_library(
 
                     click.echo("\nCreating pull requests...")
                     pr_body = (
-                        f"This PR adds the Fortran library **{library_id}** "
-                        f"version {config.version} to Compiler Explorer.\n\n"
+                        f"This PR adds the Fortran library **{library_name}** "
+                        f"{describe_versions(versions)} to Compiler Explorer.\n\n"
                     )
                     pr_body += f"- GitHub URL: {config.github_url}\n"
                     pr_body += "- Package Manager: FPM (Fortran Package Manager)"
@@ -1013,7 +1162,7 @@ def process_fortran_library(
             else:
                 display_authentication_warning()
                 return False
-            return True
+            return not failed
 
         except Exception as e:
             click.echo(f"\n❌ Error processing Fortran library: {e}", err=True)
@@ -1036,6 +1185,102 @@ def resolve_import_path(module: str, version: str, import_path: str | None) -> s
     return detected
 
 
+def resolve_go_versions(config: LibraryConfig) -> bool:
+    """Set the module and import path to use, checking them against every version"""
+    entered_module, resolved_modules = config.module, {}
+    click.echo("Resolving module path...")
+    try:
+        for version in config.get_versions():
+            module, import_path = resolve_go_module(entered_module, version)
+            resolved_modules.setdefault(module, []).append(version)
+            if module != entered_module:
+                config.import_path = config.import_path or import_path
+
+        if len(resolved_modules) > 1:
+            click.echo("Error: these versions are in different Go modules:", err=True)
+            for module, versions in resolved_modules.items():
+                click.echo(f"  - {module}: {format_versions(versions)}", err=True)
+            click.echo("Run the wizard once for each module.", err=True)
+            return False
+
+        [resolved_module] = resolved_modules
+        if resolved_module != entered_module:
+            click.echo(f"Using module path {resolved_module} (entered: {entered_module})")
+            config.module = resolved_module
+            config.library_id = GoHandler.suggest_library_id_static(resolved_module)
+
+        for version in config.get_versions():
+            config.import_path = resolve_import_path(config.module, version, config.import_path)
+    except AmbiguousImportPathError as e:
+        click.echo(f"Error: {e}", err=True)
+        click.echo("Pass --import-path with the one to build.", err=True)
+        return False
+    except GoModuleResolutionError as e:
+        click.echo(f"Error: {e}", err=True)
+        return False
+    return True
+
+
+def add_go_version(
+    config: LibraryConfig,
+    go_handler: GoHandler,
+    git_mgr: GitManager,
+    build_test: str,
+) -> bool:
+    """Add one version of a Go library to both repositories, and test it"""
+    library_id = go_handler.add_library(config)
+    if not library_id:
+        click.echo("Failed to add library to libraries.yaml", err=True)
+        return False
+
+    click.echo("Updating go.amazon.properties...")
+    config.library_id = library_id
+    if not go_handler.update_go_properties(library_id, config):
+        click.echo("Failed to update Go properties", err=True)
+        return False
+
+    click.echo(SUCCESS_MODIFIED_FILES)
+
+    # Run build test based on mode
+    should_build_test = build_test.lower()
+    is_auto_mode = should_build_test == "auto"
+
+    if should_build_test != "no":
+        if platform.system() == "Windows":
+            if should_build_test == "yes":
+                click.echo("\nBuild test is not supported on Windows")
+        else:
+            available, msg = go_handler.is_build_test_available()
+            if not available:
+                if should_build_test == "yes":
+                    click.echo(f"\n{msg}", err=True)
+                    return False
+                # Auto mode: silently skip if no compiler
+            else:
+                click.echo(f"\nRunning Go build test... ({msg})")
+                build_result = go_handler.run_build_test(library_id, config.version)
+                if not build_result.success:
+                    click.echo("Build test failed.", err=True)
+                    if build_result.staging_dir:
+                        git_mgr.keep_temp = True
+                        click.echo(
+                            f"   Build directory: {build_result.staging_dir}",
+                            err=True,
+                        )
+                    if is_auto_mode:
+                        click.echo(
+                            "   Hint: Use --build-test=no to skip build testing "
+                            "if this failure is expected.",
+                            err=True,
+                        )
+                    return False
+                click.echo("Build test passed")
+                if build_result.artifacts:
+                    click.echo("  Artifacts produced:")
+                    click.echo(f"  {build_result.get_artifact_summary()}")
+    return True
+
+
 def process_go_library(
     config: LibraryConfig,
     github_token: str | None = None,
@@ -1047,43 +1292,21 @@ def process_go_library(
     yes: bool = False,
 ) -> bool:
     """Process a Go library addition"""
+    requested = config.get_versions()
     click.echo(
-        f"\nProcessing Go module: {config.module} ({config.library_id or 'auto'}) {config.version}"
+        f"\nProcessing Go module: {config.module} ({config.library_id or 'auto'}) "
+        f"{format_versions(requested)}"
     )
 
-    if config.module:
-        click.echo("Resolving module path...")
-        try:
-            resolved_module, resolved_import = resolve_go_module(
-                config.module, config.get_primary_version()
-            )
-        except GoModuleResolutionError as e:
-            click.echo(f"Error: {e}", err=True)
-            return False
-        if resolved_module != config.module:
-            click.echo(f"Using module path {resolved_module} (entered: {config.module})")
-            config.import_path = config.import_path or resolved_import
-            config.module = resolved_module
-            config.library_id = GoHandler.suggest_library_id_static(resolved_module)
-
-        try:
-            config.import_path = resolve_import_path(
-                config.module, config.get_primary_version(), config.import_path
-            )
-        except AmbiguousImportPathError as e:
-            click.echo(f"Error: {e}", err=True)
-            click.echo("Pass --import-path with the one to build.", err=True)
-            return False
-        except GoModuleResolutionError as e:
-            click.echo(f"Error: {e}", err=True)
-            return False
+    if config.module and not resolve_go_versions(config):
+        return False
 
     with GitManager(github_token, debug=debug, keep_temp=keep_temp, dry_run=dry_run) as git_mgr:
         click.echo("Cloning repositories...")
         main_repo_path, infra_repo_path = git_mgr.clone_repositories()
 
         library_name = config.library_id or GoHandler.suggest_library_id_static(config.module)
-        branch_name = f"add-go-{library_name}-{config.version}".replace(".", "-")
+        branch_name = f"add-go-{library_name}-{branch_versions(requested)}".replace(".", "-")
         infra_branch = f"{branch_name}-infra"
         main_branch = f"{branch_name}-main"
         git_mgr.create_branch(infra_repo_path, infra_branch)
@@ -1093,57 +1316,17 @@ def process_go_library(
         go_handler = GoHandler(infra_repo_path, main_repo_path, debug=debug)
 
         try:
-            library_id = go_handler.add_library(config)
-            if not library_id:
-                click.echo("Failed to add library to libraries.yaml", err=True)
+            added, failed = add_versions(
+                config,
+                git_mgr,
+                lambda version_config: add_go_version(
+                    version_config, go_handler, git_mgr, build_test
+                ),
+                yes or dry_run,
+            )
+            if failed and not added:
                 return False
-
-            click.echo("Updating go.amazon.properties...")
-            config.library_id = library_id
-            if not go_handler.update_go_properties(library_id, config):
-                click.echo("Failed to update Go properties", err=True)
-                return False
-
-            click.echo(SUCCESS_MODIFIED_FILES)
-
-            # Run build test based on mode
-            should_build_test = build_test.lower()
-            is_auto_mode = should_build_test == "auto"
-
-            if should_build_test != "no":
-                if platform.system() == "Windows":
-                    if should_build_test == "yes":
-                        click.echo("\nBuild test is not supported on Windows")
-                else:
-                    available, msg = go_handler.is_build_test_available()
-                    if not available:
-                        if should_build_test == "yes":
-                            click.echo(f"\n{msg}", err=True)
-                            return False
-                        # Auto mode: silently skip if no compiler
-                    else:
-                        click.echo(f"\nRunning Go build test... ({msg})")
-                        build_result = go_handler.run_build_test(library_id, config.version)
-                        if not build_result.success:
-                            click.echo("Build test failed.", err=True)
-                            if build_result.staging_dir:
-                                git_mgr.keep_temp = True
-                                click.echo(
-                                    f"   Build directory: {build_result.staging_dir}",
-                                    err=True,
-                                )
-                            if is_auto_mode:
-                                click.echo(
-                                    "   Hint: Use --build-test=no to skip build testing "
-                                    "if this failure is expected.",
-                                    err=True,
-                                )
-                            click.echo("Aborting.", err=True)
-                            return False
-                        click.echo("Build test passed")
-                        if build_result.artifacts:
-                            click.echo("  Artifacts produced:")
-                            click.echo(f"  {build_result.get_artifact_summary()}")
+            versions = added or requested
 
             # Show diffs if verify or dry_run flag is set
             if verify or dry_run:
@@ -1172,20 +1355,20 @@ def process_go_library(
                 # Exit early if dry-run mode
                 if dry_run:
                     click.echo("\nDry run complete - no changes committed.")
-                    return True
+                    return not failed
 
                 if not yes and not click.confirm("\nDo you want to proceed with these changes?"):
                     click.echo("Changes cancelled.")
                     return False
 
-            commit_msg = f"Add Go library {library_id} {config.version}"
+            commit_msg = f"Add Go library {library_name} {summarise_versions(versions)}"
 
             infra_committed = git_mgr.commit_changes(infra_repo_path, commit_msg)
             main_committed = git_mgr.commit_changes(main_repo_path, commit_msg)
 
             if not infra_committed and not main_committed:
                 click.echo("Library version already exists - no changes to commit.")
-                return True
+                return not failed
 
             if github_token:
                 # Only proceed with pushing and PRs if we have commits
@@ -1199,9 +1382,9 @@ def process_go_library(
 
                     click.echo("\nCreating pull requests...")
                     pr_body = (
-                        f"This PR adds the Go library **{library_id}** "
+                        f"This PR adds the Go library **{library_name}** "
                         f"(module: `{config.module}`) "
-                        f"version {config.version} to Compiler Explorer.\n\n"
+                        f"{describe_versions(versions)} to Compiler Explorer.\n\n"
                     )
                     pr_body += f"- Go module: {config.module}\n"
                     pr_body += "- Build type: gomod"
@@ -1234,7 +1417,7 @@ def process_go_library(
             else:
                 display_authentication_warning()
                 return False
-            return True
+            return not failed
 
         except Exception as e:
             click.echo(f"\nError processing Go library: {e}", err=True)
@@ -1252,7 +1435,7 @@ def process_library(
     keep_temp: bool,
     yes: bool,
 ) -> bool:
-    """Add one library version with its language's process function; False if it failed"""
+    """Add the library with its language's process function; False if any version failed"""
     if config.is_rust():
         return process_rust_library(
             config, github_token, verify, dry_run, debug, build_test, keep_temp, yes
@@ -1528,30 +1711,7 @@ def main(
             click.echo("\nLibrary Configuration:")
             click.echo(config.model_dump_json(indent=2))
 
-        # Handle multi-version processing
-        if config.is_multi_version():
-            versions = config.get_versions()
-            click.echo(f"\n🔢 Processing {len(versions)} versions: {', '.join(versions)}")
-
-            failed = False
-            for i, version in enumerate(versions, 1):
-                click.echo(f"\n--- Processing version {i}/{len(versions)}: {version} ---")
-                single_config = create_single_version_config(config, version)
-                if not process_library(
-                    single_config,
-                    github_token,
-                    verify,
-                    dry_run,
-                    debug,
-                    install_test,
-                    build_test,
-                    keep_temp,
-                    yes,
-                ):
-                    failed = True
-            if failed:
-                sys.exit(1)
-        elif not process_library(
+        if not process_library(
             config,
             github_token,
             verify,

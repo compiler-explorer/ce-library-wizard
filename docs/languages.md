@@ -252,10 +252,13 @@ Comma-separated versions:
 
 ### Multi-Version Processing
 When multiple versions are specified:
-- Each version is processed sequentially
-- Individual PRs are created for each version
-- Progress is shown for each version
-- If one version fails, the process continues with remaining versions
+- All versions go into one PR per repository, so they don't conflict with each other
+- Versions are added and tested one at a time, and progress is shown for each
+- If a version fails, its changes are undone and you're asked whether to go on with the others
+  (`-y` goes on without asking). The wizard still exits with an error, so scripts notice
+- Versions that Compiler Explorer already has are left out of the PR
+- Go versions must all belong to the same module. Run the wizard separately for, say, `example.com/mod`
+  and `example.com/mod/v2`
 
 ## Property File Management
 

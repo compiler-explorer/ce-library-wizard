@@ -20,7 +20,7 @@ See the [Quick Start Guide](docs/quick-start.md) for more examples.
 - ⚔️ **C** - Shared/static library support  
 - ⚡ **C++** - Smart library type detection
 - 🔧 **Fortran** - FPM package integration
-- 🔢 **Multi-version** - Add multiple versions in one command
+- 🔢 **Multi-version** - Add multiple versions in one command and one PR per repository
 - 🔐 Multiple authentication methods
 - 🍴 Automatic GitHub fork management
 - 📝 Preview changes before committing
