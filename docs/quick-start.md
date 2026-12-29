@@ -153,7 +153,7 @@ For debugging, keep the temporary directories after the tool exits:
 ```
 
 ### Add Multiple Versions
-Add multiple versions of the same library in one operation:
+Add multiple versions of the same library in one operation. They all go into one PR per repository:
 ```bash
 ./run.sh --lang=rust --lib=serde --ver=1.0.193,1.0.194,1.0.195
 ```

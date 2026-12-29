@@ -70,16 +70,6 @@ def test_declined_confirmation_exits_1(go_flow_until_commit):
     go_flow_until_commit.commit_changes.assert_not_called()
 
 
-def test_failed_version_still_processes_the_rest_then_exits_1(monkeypatch):
-    process_library = MagicMock(side_effect=[False, True])
-    monkeypatch.setattr(cli_main, "process_library", process_library)
-
-    result = run(["--lang", "rust", "--lib", "serde", "--ver", "1.0.0,2.0.0"])
-
-    assert result.exit_code == 1
-    assert [c.args[0].version for c in process_library.call_args_list] == ["1.0.0", "2.0.0"]
-
-
 def test_failed_top_rust_crates_exits_1(monkeypatch):
     monkeypatch.setattr(cli_main, "process_top_rust_crates", MagicMock(return_value=False))
 
